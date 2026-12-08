@@ -1,0 +1,112 @@
+---
+title: "Greenhouse experiments in R"
+output:
+  html_document:
+    toc: true
+---
+
+This example uses synthetic plants to demonstrate a reproducible analysis and the consequences of different permutation designs.
+
+```{r setup}
+set.seed(385)
+design <- expand.grid(
+  substrate = c("Coir", "Loam", "Sand"),
+  light = c("Standard", "Extended"),
+  repeat_id = seq_len(24),
+  stringsAsFactors = FALSE
+)
+design$substrate <- factor(design$substrate)
+design$light <- factor(design$light, levels = c("Standard", "Extended"))
+design$start_cm <- rnorm(nrow(design), mean = 12, sd = 1.5)
+substrate_gain <- c(Coir = 1.5, Loam = 3, Sand = 0)
+```
+
+```{r generate}
+extended <- design$light == "Extended"
+design$height_cm <- 6 + 1.1 * design$start_cm +
+  substrate_gain[as.character(design$substrate)] +
+  1.6 * extended + 2.1 * (design$substrate == "Loam" & extended) +
+  rnorm(nrow(design), sd = 2)
+```
+
+## Substrate and light interaction
+
+```{r anova, fig.width=9, fig.height=4}
+factor_model <- aov(height_cm ~ substrate * light, data = design)
+knitr::kable(summary(factor_model)[[1]], digits = 3)
+
+par(mfrow = c(1, 2))
+boxplot(height_cm ~ substrate, data = design,
+        xlab = "Substrate", ylab = "Final height (cm)")
+with(design, interaction.plot(substrate, light, height_cm,
+                            xlab = "Substrate", ylab = "Mean final height (cm)"))
+```
+
+The interaction term evaluates whether the average light effect varies by substrate. Use the interaction profile alongside the F test to see which combinations drive the result.
+
+## Regression and residual diagnostics
+
+```{r regression, fig.width=9, fig.height=4}
+height_model <- lm(height_cm ~ start_cm + substrate * light, data = design)
+knitr::kable(coef(summary(height_model)), digits = 3)
+par(mfrow = c(1, 2))
+plot(height_model, which = c(1, 2))
+```
+
+The residual plot checks for curvature and changing spread. The Q–Q plot compares residual quantiles with those of a normal distribution.
+
+## One-change scenarios
+
+```{r prediction}
+scenario <- data.frame(
+  label = c("Baseline", "Extended light", "Switch to loam"),
+  start_cm = 12,
+  substrate = c("Coir", "Coir", "Loam"),
+  light = c("Standard", "Extended", "Standard")
+)
+estimate <- as.data.frame(predict(height_model, newdata = scenario,
+                                  interval = "confidence", level = 0.95))
+estimate$change_from_baseline_cm <- estimate$fit - estimate$fit[1]
+names(estimate)[1:3] <- c("fitted_cm", "lower_95", "upper_95")
+knitr::kable(cbind(scenario["label"], estimate), digits = 2)
+```
+
+Each scenario changes a single setting. The interval describes the estimated mean height at those settings.
+
+## Why the permutation design matters
+
+A second synthetic example assigns treatment more often to batch B, where plants grow taller for other reasons. It adds no treatment effect. The blocked procedure resamples treatment labels within each batch and preserves the original allocation counts.
+
+```{r permutation, fig.width=9, fig.height=4}
+set.seed(386)
+batch <- rep(c("A", "B"), each = 48)
+blocks <- split(seq_along(batch), batch)
+treated <- c(rep(TRUE, 12), rep(FALSE, 36), rep(TRUE, 36), rep(FALSE, 12))
+height <- 10 + 4 * (batch == "B") + rnorm(length(batch))
+mean_difference <- function(labels) mean(height[labels]) - mean(height[!labels])
+observed <- mean_difference(treated)
+simulation_count <- 4999L
+
+pooled_null <- replicate(simulation_count, mean_difference(sample(treated)))
+blocked_null <- replicate(simulation_count, {
+  shuffled <- treated
+  for (indices in blocks) shuffled[indices] <- sample(treated[indices])
+  mean_difference(shuffled)
+})
+# Use an upper-tail test for a positive treatment effect.
+upper_p <- function(null) (1 + sum(null >= observed)) / (length(null) + 1)
+knitr::kable(data.frame(
+  scheme = c("Pooled", "Within batch"),
+  observed_cm = observed,
+  null_mean_cm = c(mean(pooled_null), mean(blocked_null)),
+  p_value = c(upper_p(pooled_null), upper_p(blocked_null))
+), digits = 3)
+
+par(mfrow = c(1, 2))
+hist(pooled_null, main = "Pooled labels", xlab = "Mean difference (cm)")
+abline(v = observed, col = "firebrick", lwd = 2)
+hist(blocked_null, main = "Labels shuffled within batch", xlab = "Mean difference (cm)")
+abline(v = observed, col = "firebrick", lwd = 2)
+```
+
+The two distributions answer different questions. The observed raw difference reflects the imbalance between batches. The blocked null keeps that imbalance and tests whether the observed difference exceeds what this allocation can generate by chance.
